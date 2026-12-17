@@ -142,6 +142,28 @@ class SettingsTest(unittest.TestCase):
             self.assertNotIn('control.example.com', ' '.join(args))
         self.assertNotIn('control.example.com', self.output.getvalue())
 
+    def test_balancer_round_trip_and_validation_before_api(self):
+        client = FakeKubectl()
+        example = tool.HERE / 'examples'
+        settings = json.loads((example / 'settings.json').read_text())
+        settings['sni_balancer']['enabled'] = True
+        outbound = json.loads((example / 'outbound.json').read_text())
+        outbound['streamSettings']['realitySettings']['serverName'] = 'example.com'
+        for name, key, obj in [('home-vpn-settings', 'settings.json', settings),
+                               ('home-vpn-upstream', 'outbound.json', outbound)]:
+            client.secrets[name]['data'][key] = base64.b64encode(json.dumps(obj).encode()).decode()
+        tool.export_settings(client, self.directory)
+        target = FakeKubectl()
+        tool.import_settings(target, self.directory, 'test')
+        self.assertEqual(target.secrets, client.secrets)
+        settings['sni_balancer']['server_names'] = ['private.example.com'] * 2
+        (self.directory / 'settings.json').write_text(json.dumps(settings))
+        invalid = FakeKubectl()
+        with self.assertRaises(tool.SettingsError) as error:
+            tool.import_settings(invalid, self.directory, 'test')
+        self.assertNotIn('private.example.com', str(error.exception))
+        self.assertEqual(invalid.calls, [])
+
     def test_import_creates_missing_secrets_without_creating_deployment(self):
         self.local_files()
         client = FakeKubectl(present=[], deployment=False)

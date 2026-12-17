@@ -109,10 +109,10 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual(next(v['configMap']['name'] for v in volumes if v['name'] == 'config'),
                              changed['ConfigMap']['metadata']['name'])
 
-    def test_manual_application(self):
+    def test_automated_application(self):
         app = yaml_documents((REPO / 'lab-cluster/applications/home-vpn.yaml').read_text())[0]
         self.assertNotIn('finalizers', app['metadata'])
-        self.assertNotIn('automated', app['spec']['syncPolicy'])
+        self.assertEqual(app['spec']['syncPolicy']['automated'], {'prune': False, 'selfHeal': True})
         self.assertEqual(set(app['spec']['syncPolicy']['syncOptions']), {'Prune=false', 'ServerSideApply=true'})
         self.assertEqual(app['spec']['source']['path'], 'lab-cluster/workloads/home-vpn')
         self.assertEqual(app['spec']['destination']['namespace'], 'home-vpn')

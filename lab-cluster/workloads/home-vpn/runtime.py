@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 ROOT = Path('/settings')
 RUNTIME = Path('/runtime')
@@ -26,6 +27,8 @@ PRIVATE6 = ['::/128', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8']
 TAGS = ['tailscale-exit', 'selective-http', 'selective-socks']
 READINESS_ERROR = 'readiness-error'
 MAX_READINESS_ERROR = 240
+SNI_PREFIX = 'upstream-sni-'
+POOL_TAG = 'upstream-pool'
 
 
 def run(*args, input=None):
@@ -223,13 +226,61 @@ def tailnet_ip(status=None):
     return ips[0]
 
 
+def valid_hostname(name):
+    if not isinstance(name, str) or len(name) > 253:
+        return False
+    labels = name.split('.')
+    return (len(labels) >= 2 and not labels[-1].isdigit()
+            and all(re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', label)
+                    for label in labels))
+
+
+def validate_balancer(settings, upstream):
+    if 'sni_balancer' not in settings:
+        return
+    pool = settings['sni_balancer']
+    if not isinstance(pool, dict) or not isinstance(pool.get('enabled'), bool):
+        raise ValueError('sni_balancer.enabled must be a boolean')
+    if not pool['enabled']:
+        return
+    stream = upstream.get('streamSettings')
+    if (upstream.get('protocol') != 'vless' or upstream.get('tag') != 'upstream'
+            or not isinstance(stream, dict) or stream.get('security') != 'reality'
+            or not isinstance(stream.get('realitySettings'), dict)
+            or not valid_hostname(stream['realitySettings'].get('serverName'))):
+        raise ValueError('SNI balancing requires a VLESS Reality upstream')
+    names = pool.get('server_names')
+    if (not isinstance(names, list) or len(names) < 2 or not all(map(valid_hostname, names))
+            or len({name.lower() for name in names}) != len(names)):
+        raise ValueError('Expected at least two unique SNI hostnames')
+    interval = pool.get('probe_interval_seconds')
+    if type(interval) is not int or not 1 <= interval <= (2**63 - 1) // 10**9:
+        raise ValueError('Invalid probe interval')
+    url = pool.get('probe_url')
+    if (not isinstance(url, str) or not url.isascii() or not url.isprintable()
+            or any(c in url for c in ' #\\') or re.search(r'%(?![a-fA-F0-9]{2})', url)):
+        raise ValueError('Invalid HTTPS probe URL')
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
+                or parsed.port == 0 or parsed.netloc.endswith(':')):
+            raise ValueError
+        if not valid_hostname(parsed.hostname):
+            address = ipaddress.ip_address(parsed.hostname)
+            if not address.is_global or address.is_multicast:
+                raise ValueError
+    except ValueError:
+        raise ValueError('Invalid HTTPS probe URL') from None
+    return pool
+
+
 def xray_config(settings, pod_ip, tail_ip, upstream, direct_domains):
     validate(settings, pod_ip)
     if ipaddress.IPv4Address(tail_ip) not in ipaddress.ip_network(settings['tailnet_cidr']):
         raise ValueError('Invalid tailnet IP')
     if upstream.get('tag') != 'upstream' or upstream.get('protocol') != 'vless':
         raise ValueError('Expected dedicated upstream VLESS outbound')
-    upstream = copy.deepcopy(upstream)
+    pool = validate_balancer(settings, upstream)
     # A literal public IPv4 avoids DNS bootstrap loops for the tunnel itself.
     endpoint = upstream['settings']['vnext'][0]
     if not ipaddress.IPv4Address(endpoint['address']).is_global:
@@ -253,18 +304,31 @@ def xray_config(settings, pod_ip, tail_ip, upstream, direct_domains):
             {'tag': prefix + '-socks', 'listen': listen, 'port': 1080, 'protocol': 'socks',
              'settings': {'auth': 'noauth', 'udp': True, 'ip': relay}, 'sniffing': sniff},
         ]
+    upstreams = []
+    if pool:
+        for i, name in enumerate(pool['server_names'], start=1):
+            candidate = copy.deepcopy(upstream)
+            candidate['tag'] = f'{SNI_PREFIX}{i:02d}'
+            candidate['streamSettings']['realitySettings']['serverName'] = name
+            upstreams.append(candidate)
+    else:
+        upstreams.append(copy.deepcopy(upstream))
+
     def rule(outbound, **match):
-        return {'type': 'field', 'inboundTag': TAGS, **match, 'outboundTag': outbound}
-    return {
+        target = ({'balancerTag': POOL_TAG} if pool and outbound == 'upstream'
+                  else {'outboundTag': outbound})
+        return {'type': 'field', 'inboundTag': TAGS, **match, **target}
+
+    config = {
         'log': {'loglevel': 'warning', 'access': 'none'},
         'dns': {'servers': [settings['xray_dns']], 'queryStrategy': 'UseIP', 'tag': 'dns-egress'},
         'inbounds': inbounds,
         # Default outbound is block, never accidental direct.
-        'outbounds': [{'tag': 'block', 'protocol': 'blackhole'}, upstream,
+        'outbounds': [{'tag': 'block', 'protocol': 'blackhole'}, *upstreams,
                       {'tag': 'direct', 'protocol': 'freedom',
                        'settings': {'domainStrategy': 'UseIPv4'}}],
         'routing': {'domainStrategy': 'IPOnDemand', 'rules': [
-            {'type': 'field', 'inboundTag': ['dns-egress'], 'outboundTag': 'upstream'},
+            rule('upstream', inboundTag=['dns-egress']),
             rule('block', ip=['geoip:private', *PRIVATE4, *PRIVATE6,
                              settings['pod_cidr'], settings['service_cidr']]),
             *([rule('direct', domain=direct_domains)] if direct_domains else []),
@@ -272,6 +336,16 @@ def xray_config(settings, pod_ip, tail_ip, upstream, direct_domains):
             rule('upstream', network='tcp,udp'), rule('block'),
         ]},
     }
+    if pool:
+        config['observatory'] = {
+            'subjectSelector': [SNI_PREFIX], 'probeURL': pool['probe_url'],
+            'probeInterval': f"{pool['probe_interval_seconds']}s", 'enableConcurrency': True,
+        }
+        config['routing']['balancers'] = [{
+            'tag': POOL_TAG, 'selector': [SNI_PREFIX],
+            'strategy': {'type': 'leastPing'}, 'fallbackTag': 'block',
+        }]
+    return config
 
 
 def configure(settings, pod_ip):

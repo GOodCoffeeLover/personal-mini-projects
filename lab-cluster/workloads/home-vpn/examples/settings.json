@@ -7,5 +7,11 @@
   "tailnet_ipv6_cidr": "fd7a:115c:a1e0::/48",
   "return_route_probe": "100.64.0.200",
   "xray_dns": "https+local://1.1.1.1/dns-query",
+  "sni_balancer": {
+    "enabled": false,
+    "server_names": ["example.com", "cdn.example.com"],
+    "probe_interval_seconds": 30,
+    "probe_url": "https://1.1.1.1/cdn-cgi/trace"
+  },
   "advertise_exit_node": true
 }

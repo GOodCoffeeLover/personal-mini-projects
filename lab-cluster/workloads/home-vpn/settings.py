@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from runtime import validate_balancer
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_KUBECONFIG = HERE.parents[1] / '.state' / 'lab-cluster.kubeconfig'
 FILES = {
@@ -109,6 +111,7 @@ def reject_constant(_):
 
 def read_files(directory):
     files = {}
+    configs = {}
     for keys in FILES.values():
         for key in keys:
             try:
@@ -124,11 +127,16 @@ def read_files(directory):
                 expected = list if key == 'direct-domains.json' else dict
                 if not isinstance(parsed, expected):
                     raise SettingsError(f'{key} must contain a JSON {expected.__name__}.')
+                configs[key] = parsed
                 if key == 'direct-domains.json' and not all(isinstance(x, str) and x.strip() for x in parsed):
                     raise SettingsError('direct-domains.json must contain nonempty strings.')
             elif not text.strip() or '\x00' in text:
                 raise SettingsError(f'{key} must contain nonempty text without NUL bytes.')
             files[key] = base64.b64encode(value).decode('ascii')
+    try:
+        validate_balancer(configs['settings.json'], configs['outbound.json'])
+    except ValueError as exc:
+        raise SettingsError(str(exc)) from None
     return files
 
 

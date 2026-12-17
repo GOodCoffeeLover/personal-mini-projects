@@ -32,6 +32,71 @@ def upstream():
     return outbound
 
 
+class BalancerTest(unittest.TestCase):
+    def setUp(self):
+        self.pool = dict(SETTINGS['sni_balancer'], enabled=True)
+        self.source = upstream()
+
+    def config(self, **overrides):
+        settings = dict(SETTINGS, sni_balancer={**self.pool, **overrides})
+        return vpn.xray_config(settings, POD_IP, TAIL_IP, self.source, DOMAINS)
+
+    def test_single_upstream_compatibility(self):
+        legacy = SETTINGS.copy()
+        del legacy['sni_balancer']
+        expected = vpn.xray_config(legacy, POD_IP, TAIL_IP, self.source, DOMAINS)
+        self.assertEqual(self.config(enabled=False, server_names=[]), expected)
+        self.assertNotIn('observatory', expected)
+        self.assertNotIn('balancers', expected['routing'])
+
+    def test_independent_copies_and_fail_closed_routing(self):
+        config = self.config()
+        self.assertEqual(self.source, upstream())
+        block, first, second, direct = config['outbounds']
+        self.assertEqual(block, {'tag': 'block', 'protocol': 'blackhole'})
+        self.assertEqual(direct['tag'], 'direct')
+        for i, candidate in enumerate([first, second]):
+            expected = upstream()
+            expected['tag'] = f'upstream-sni-{i+1:02d}'
+            expected['streamSettings']['realitySettings']['serverName'] = self.pool['server_names'][i]
+            self.assertEqual(candidate, expected)
+        first['settings']['vnext'].clear()
+        self.assertEqual(second['settings'], self.source['settings'])
+        self.assertEqual(config['observatory'], {
+            'subjectSelector': ['upstream-sni-'], 'probeInterval': '30s',
+            'probeURL': 'https://1.1.1.1/cdn-cgi/trace', 'enableConcurrency': True})
+        self.assertEqual(config['routing']['balancers'], [{
+            'tag': 'upstream-pool', 'selector': ['upstream-sni-'],
+            'strategy': {'type': 'leastPing'}, 'fallbackTag': 'block'}])
+        single = self.config(enabled=False)
+        self.assertEqual(config['dns'], single['dns'])
+        expected = single['routing']['rules']
+        for idx in (0, -2):
+            self.assertEqual(expected[idx].pop('outboundTag'), 'upstream')
+            expected[idx]['balancerTag'] = 'upstream-pool'
+        self.assertEqual(config['routing']['rules'], expected)
+
+    def test_invalid_balancer_options(self):
+        invalid = {'enabled': [None, 1, 'true'],
+                   'server_names': [[], ['a.com'], 'ab', ['a.com', 'A.COM'],
+                                    *[['a.com', n] for n in ('', None, 'a', 'a.', '*.a.net',
+                                                             '-b.net', 'a..net', '1.2.3.4', '::1')]],
+                   'probe_interval_seconds': [0, -1, True, 0.1, '30', 10**12],
+                   'probe_url': [None, 'http://example.org', 'https://', 'https://abc:def',
+                                 'https://a.com/%zz', 'https://u@a.com', 'https://127.0.0.1',
+                                 'https://a.com/?x= a', 'https://a.com/#fragment']}
+        for key, values in invalid.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    self.config(**{key: value})
+        for value in (None, [], {}):
+            with self.assertRaises(ValueError):
+                vpn.validate_balancer({'sni_balancer': value}, self.source)
+        self.source['streamSettings']['security'] = 'tls'
+        with self.assertRaises(ValueError):
+            self.config()
+
+
 class ConfigTest(unittest.TestCase):
     def setUp(self):
         self.config = vpn.xray_config(SETTINGS, POD_IP, TAIL_IP, upstream(), DOMAINS)
